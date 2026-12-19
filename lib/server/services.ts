@@ -21,6 +21,11 @@ import {
   resourcePermission,
 } from './policy'
 import { quoteTotals } from '../frontend-model'
+import {
+  QUOTE_REQUEST_TRANSITIONS,
+  hasQuotationDelivery,
+  requiresQuoteRequestReason,
+} from '../quote-request-workflow'
 
 export {
   productInput as productSchema,
@@ -563,45 +568,31 @@ export class BackendService {
   ) {
     const row = (await this.read('quote_requests', id, actor)) as SalesRequest
     if (row.version !== version) throw conflict()
-    const transitions: Record<RequestStatus, RequestStatus[]> = {
-      new: ['assigned', 'lost', 'cancelled'],
-      assigned: ['in_progress', 'lost', 'cancelled'],
-      in_progress: ['awaiting_customer', 'quoted', 'lost', 'cancelled'],
-      awaiting_customer: ['in_progress', 'quoted', 'lost', 'cancelled'],
-      quoted: ['in_progress', 'won', 'lost', 'cancelled'],
-      won: ['in_progress'],
-      lost: ['in_progress'],
-      cancelled: ['in_progress'],
-    }
     assert(
-      transitions[row.status]?.includes(next),
+      QUOTE_REQUEST_TRANSITIONS[row.status]?.includes(next),
       'Invalid request status transition.',
+      'RFQ_INVALID_TRANSITION',
     )
-    if (
-      ['won', 'lost', 'cancelled', 'awaiting_customer'].includes(next) ||
-      ['won', 'lost', 'cancelled'].includes(row.status)
-    )
+    if (requiresQuoteRequestReason(row.status, next))
       assert(
         reason.trim().length >= 3,
         'A reason or approval reference is required.',
+        'RFQ_REASON_REQUIRED',
       )
     if (next === 'assigned')
-      assert(row.assignedTo, 'Assign an admin account first.')
+      assert(row.assignedTo, 'Assign an admin account first.', 'RFQ_ASSIGNEE_REQUIRED')
     if (next === 'quoted') {
       const result = await this.repository.list(
         'quotations',
-        { page: 1, pageSize: 1000, q: id },
+        { page: 1, pageSize: 1000, requestId: id },
         actor,
       )
       assert(
         result.data.some(
-          (q) =>
-            q.requestId === id &&
-            (q.status === 'sent' ||
-              Boolean(q.delivery) ||
-              ['accepted', 'rejected'].includes(String(q.status))),
+          (q) => q.requestId === id && hasQuotationDelivery({ status: q.status, delivery: q.delivery }),
         ),
         'Record delivery of an issued quotation first.',
+        'RFQ_DELIVERY_REQUIRED',
       )
     }
     return this.repository.command({
