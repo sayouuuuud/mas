@@ -6,6 +6,7 @@ export type Filters = {
   q?: string
   status?: string
   contactId?: string
+  requestId?: string
   organizationId?: string
   visibility?: string
   usage?: string

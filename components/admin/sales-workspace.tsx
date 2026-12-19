@@ -10,6 +10,7 @@ import {
   Download,
   Loader2,
   Plus,
+  Settings2,
   Trash2,
 } from 'lucide-react'
 import {
@@ -32,15 +33,21 @@ import {
   formatApiError,
 } from '@/lib/api-client'
 import { invalidateLiveQueries, useLiveQuery } from '@/lib/live-query'
+import {
+  QUOTE_REQUEST_TRANSITIONS,
+  hasQuotationDelivery,
+  requiresQuoteRequestReason,
+} from '@/lib/quote-request-workflow'
 import type {
   AdminInquiry,
   AdminQuoteRequest,
   AdminTeamMember,
   CompanySettingsRecord,
   ContentBlockRecord,
-  CustomerContact,
+  QuoteRequestStatus,
   QuotationRecord,
   ReportsSummary,
+  SalesEvent,
   UnitRecord,
 } from '@/lib/types'
 
@@ -57,15 +64,73 @@ const RFQ_STATUSES = [
   'cancelled',
 ] as const
 
-const RFQ_TRANSITIONS: Record<string, string[]> = {
-  new: ['assigned', 'cancelled'],
-  assigned: ['in_progress', 'awaiting_customer', 'cancelled'],
-  in_progress: ['awaiting_customer', 'quoted', 'cancelled'],
-  awaiting_customer: ['in_progress', 'quoted', 'cancelled'],
-  quoted: ['awaiting_customer', 'won', 'lost', 'cancelled'],
-  won: ['in_progress'],
-  lost: ['in_progress'],
-  cancelled: ['in_progress'],
+type Copy = ReturnType<typeof useCopy>
+type RequestAction = 'assignment' | 'transition' | 'priority' | 'follow-up' | 'note'
+type RequestFeedback = { action: RequestAction; message: string; error?: boolean }
+
+const PRIORITY_OPTIONS = {
+  low: ['منخفضة', 'Low', 'neutral'],
+  normal: ['عادية', 'Normal', 'muted'],
+  high: ['مرتفعة', 'High', 'gold'],
+  urgent: ['عاجلة', 'Urgent', 'red'],
+} as const
+
+type RequestPriority = keyof typeof PRIORITY_OPTIONS
+
+const REQUEST_EVENT_LABELS: Record<string, [string, string]> = {
+  received: ['تم استلام الطلب', 'Request received'],
+  converted: ['تم تحويل الاستفسار إلى طلب عرض سعر', 'Converted from an inquiry'],
+  assign: ['تم تحديث التعيين', 'Assignment updated'],
+  transition: ['تم تغيير الحالة', 'Status changed'],
+  update_follow_up: ['تم تحديث بيانات إدارة الطلب', 'Request settings updated'],
+  note: ['تمت إضافة ملاحظة داخلية', 'Internal note added'],
+}
+
+const CONTACT_CHANNEL_LABELS: Record<string, [string, string]> = {
+  whatsapp: ['واتساب', 'WhatsApp'],
+  phone: ['الهاتف', 'Phone'],
+  email: ['البريد الإلكتروني', 'Email'],
+}
+
+function requestStatusLabel(status: string, c: Copy) {
+  return Object.hasOwn(REQUEST_STATUS_LABELS, status)
+    ? c(...REQUEST_STATUS_LABELS[status])
+    : c('حالة غير معروفة', 'Unknown status')
+}
+
+function requestEventLabel(event: SalesEvent, c: Copy) {
+  if (event.kind === 'assign' && event.detail?.assignedTo === null)
+    return c('تم إلغاء تعيين المسؤول', 'Assignee removed')
+  return Object.hasOwn(REQUEST_EVENT_LABELS, event.kind)
+    ? c(...REQUEST_EVENT_LABELS[event.kind])
+    : c('تم تسجيل حدث للطلب', 'Request activity recorded')
+}
+
+function requestActionError(error: unknown, lang: 'ar' | 'en', c: Copy) {
+  if (error instanceof BackendError && error.status === 422) {
+    switch (error.code) {
+      case 'RFQ_INVALID_TRANSITION':
+        return c('الانتقال ده مش متاح من حالة الطلب الحالية.', 'This transition is unavailable from the current status.')
+      case 'RFQ_REASON_REQUIRED':
+        return c('اكتب سبب الانتقال أو مرجع الموافقة (٣ أحرف على الأقل).', 'Enter a reason or approval reference (at least 3 characters).')
+      case 'RFQ_ASSIGNEE_REQUIRED':
+        return c('عيّن مسؤولًا للطلب أولًا.', 'Assign an admin to this request first.')
+      case 'RFQ_DELIVERY_REQUIRED':
+        return c('سجّل إرسال عرض سعر صادر لهذا الطلب أولًا.', 'Record delivery of an issued quotation for this request first.')
+      default:
+        return c('تعذر حفظ التغيير. راجع البيانات ومتطلبات الإجراء وحاول مرة تانية.', 'Unable to save this change. Check the fields and action requirements, then try again.')
+    }
+  }
+  return formatApiError(error, lang)
+}
+
+function RequestActionFeedback({ action, feedback }: { action: RequestAction; feedback: RequestFeedback | null }) {
+  if (feedback?.action !== action) return null
+  return (
+    <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-sm text-red-700' : 'text-sm text-primary'}>
+      {feedback.message}
+    </p>
+  )
 }
 
 const INQUIRY_STATUSES = [
@@ -504,13 +569,17 @@ export function RequestsPage({ id }: { id?: string }) {
   })
 
   const quotationsQuery = useLiveQuery(
-    id ? `/admin/quotations?requestId=${id}&pageSize=20` : null,
-    async () =>
-      (
-        await api<QuotationRecord[]>(
-          `/admin/quotations?requestId=${id}&pageSize=20`,
-        )
-      ).data,
+    id ? `/admin/quotations?requestId=${id}&pageSize=48` : null,
+    async () => {
+      const path = `/admin/quotations?requestId=${id}&pageSize=48`
+      const first = await api<QuotationRecord[]>(path)
+      const quotations = [...first.data]
+      for (let page = 2; page <= (first.meta?.totalPages ?? 1); page++) {
+        const result = await api<QuotationRecord[]>(`${path}&page=${page}`)
+        quotations.push(...result.data)
+      }
+      return quotations
+    },
   )
 
   const teamQuery = useLiveQuery(
@@ -519,44 +588,41 @@ export function RequestsPage({ id }: { id?: string }) {
       (await api<AdminTeamMember[]>('/admin/team?page=1&pageSize=48')).data,
   )
 
-  const customersQuery = useLiveQuery(
-    id ? '/admin/customers?page=1&pageSize=48' : null,
-    async () =>
-      (await api<CustomerContact[]>('/admin/customers?page=1&pageSize=48'))
-        .data,
-  )
-
-  const [priority, setPriority] = useState<
-    'low' | 'normal' | 'high' | 'urgent'
-  >('normal')
+  const [priority, setPriority] = useState<RequestPriority>('normal')
   const [followUpDate, setFollowUpDate] = useState('')
   const [followUpTime, setFollowUpTime] = useState('')
   const [followUpError, setFollowUpError] = useState('')
   const [contactId, setContactId] = useState('')
   const [assigneeId, setAssigneeId] = useState('')
-  const [nextStatus, setNextStatus] = useState('')
+  const [nextStatus, setNextStatus] = useState<QuoteRequestStatus | ''>('')
   const [reason, setReason] = useState('')
   const [note, setNote] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState('')
-  const [errorMsg, setErrorMsg] = useState('')
+  const [pendingAction, setPendingAction] = useState<RequestAction | null>(null)
+  const [feedback, setFeedback] = useState<RequestFeedback | null>(null)
+  const busy = pendingAction !== null
 
   const request = detailQuery.data
 
   useEffect(() => {
-    if (!request) return
-    setPriority(request.priority || 'normal')
+    setPriority(request?.priority || 'normal')
+  }, [id, request?.priority])
+
+  useEffect(() => {
     const [date = '', time = ''] = toDatetimeLocalValue(
-      request.followUpAt,
+      request?.followUpAt,
     ).split('T')
     setFollowUpDate(date)
     setFollowUpTime(time)
     setFollowUpError('')
-    setContactId(request.contactId || '')
-    setAssigneeId(request.assignedTo || '')
-    const allowed = RFQ_TRANSITIONS[request.status] || []
-    setNextStatus((prev) => (allowed.includes(prev) ? prev : allowed[0] || ''))
-  }, [request])
+  }, [id, request?.followUpAt])
+
+  useEffect(() => setContactId(request?.contactId || ''), [id, request?.contactId])
+  useEffect(() => setAssigneeId(request?.assignedTo || ''), [id, request?.assignedTo])
+
+  useEffect(() => {
+    setNextStatus('')
+    setReason('')
+  }, [id, request?.status])
 
   if (!id) {
     return (
@@ -580,7 +646,7 @@ export function RequestsPage({ id }: { id?: string }) {
   }
 
   if (detailQuery.isLoading) return <LoadingState />
-  if (detailQuery.error || !request) {
+  if (!request) {
     return (
       <ErrorState
         error={detailQuery.error}
@@ -590,11 +656,13 @@ export function RequestsPage({ id }: { id?: string }) {
     )
   }
 
-  const allowedTransitions = RFQ_TRANSITIONS[request.status] || []
-  const needsReason =
-    nextStatus === 'lost' ||
-    nextStatus === 'cancelled' ||
-    ['won', 'lost', 'cancelled'].includes(request.status)
+  const linkedQuotations = quotationsQuery.data || []
+  const allowedTransitions = QUOTE_REQUEST_TRANSITIONS[request.status] || []
+  const needsReason = nextStatus !== '' && requiresQuoteRequestReason(request.status, nextStatus)
+  const awaitingAssignee = nextStatus === 'assigned' && !request.assignedTo
+  const awaitingDelivery = nextStatus === 'quoted' && !linkedQuotations.some(hasQuotationDelivery)
+  const canTransition = !busy && nextStatus !== '' && allowedTransitions.includes(nextStatus) &&
+    !awaitingAssignee && !awaitingDelivery && (!needsReason || reason.trim().length >= 3)
 
   async function refreshAfterMutation() {
     invalidateLiveQueries('/admin/quote-requests')
@@ -603,11 +671,47 @@ export function RequestsPage({ id }: { id?: string }) {
     await detailQuery.refresh()
   }
 
+  async function performRequestAction(
+    action: RequestAction,
+    path: string,
+    method: 'PATCH' | 'POST',
+    body: Record<string, unknown>,
+    message: string,
+  ) {
+    if (busy || !request) return
+    setPendingAction(action)
+    setFeedback(null)
+    try {
+      await api(`/admin/quote-requests/${request.id}${path}`, {
+        method,
+        body: { ...body, version: request.version },
+      })
+      if (action === 'transition') {
+        setNextStatus('')
+        setReason('')
+      }
+      if (action === 'note') setNote('')
+      setFeedback({ action, message })
+      await refreshAfterMutation().catch(() => {
+        setFeedback({
+          action,
+          message: c('تم الحفظ، لكن تعذر تحديث بيانات الطلب. حدّث الصفحة لعرض آخر تغيير.', 'Saved, but the request could not be refreshed. Reload to see the latest change.'),
+          error: true,
+        })
+      })
+    } catch (err) {
+      setFeedback({ action, message: requestActionError(err, lang, c), error: true })
+      if (err instanceof BackendError && err.status === 409)
+        await detailQuery.refresh().catch(() => undefined)
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
   async function saveMetadata(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     if (busy || !request) return
-    setFeedback('')
-    setErrorMsg('')
+    setFeedback(null)
     setFollowUpError('')
 
     let followUpIso: string | null = null
@@ -646,111 +750,34 @@ export function RequestsPage({ id }: { id?: string }) {
           : date.toISOString()
     }
 
-    setBusy(true)
-    try {
-      await api(`/admin/quote-requests/${request.id}`, {
-        method: 'PATCH',
-        body: {
-          version: request.version,
-          priority,
-          followUpAt: followUpIso,
-          contactId: contactId || null,
-        },
-      })
-      await refreshAfterMutation()
-      setFeedback(
-        c('تم حفظ بيانات المتابعة بنجاح.', 'Follow-up details saved.'),
-      )
-    } catch (err) {
-      setErrorMsg(formatApiError(err, lang))
-    } finally {
-      setBusy(false)
-    }
+    await performRequestAction('follow-up', '', 'PATCH', {
+      followUpAt: followUpIso,
+      contactId: contactId || null,
+    }, c('تم حفظ المتابعة والربط.', 'Follow-up and contact link saved.'))
   }
 
   async function saveAssignment() {
-    if (busy || !request) return
-    setBusy(true)
-    setFeedback('')
-    setErrorMsg('')
-    try {
-      await api(`/admin/quote-requests/${request.id}/assign`, {
-        method: 'POST',
-        body: {
-          version: request.version,
-          assignedTo: assigneeId || null,
-        },
-      })
-      await refreshAfterMutation()
-      setFeedback(c('تم تحديث مسؤول الطلب.', 'Assignee updated.'))
-    } catch (err) {
-      setErrorMsg(formatApiError(err, lang))
-    } finally {
-      setBusy(false)
-    }
+    await performRequestAction('assignment', '/assign', 'POST', {
+      assignedTo: assigneeId || null,
+    }, c('تم تحديث مسؤول الطلب.', 'Assignee updated.'))
   }
 
   async function runTransition(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (busy || !request || !nextStatus) return
-    if (needsReason && reason.trim().length < 3) {
-      setErrorMsg(
-        c(
-          'أدخل سببًا واضحًا (3 أحرف على الأقل) لهذا الانتقال.',
-          'Please enter a reason (at least 3 characters) for this transition.',
-        ),
-      )
-      return
-    }
-    setBusy(true)
-    setFeedback('')
-    setErrorMsg('')
-    try {
-      await api(`/admin/quote-requests/${request.id}/transitions`, {
-        method: 'POST',
-        body: {
-          version: request.version,
-          status: nextStatus,
-          reason: reason.trim(),
-        },
-      })
-      setReason('')
-      await refreshAfterMutation()
-      setFeedback(
-        c(
-          'تم تحديث حالة الطلب وتسجيل الحدث.',
-          'Status transitioned and logged.',
-        ),
-      )
-    } catch (err) {
-      setErrorMsg(formatApiError(err, lang))
-    } finally {
-      setBusy(false)
-    }
+    if (!canTransition) return
+    await performRequestAction('transition', '/transitions', 'POST', {
+      status: nextStatus,
+      reason: reason.trim(),
+    }, c('تم تحديث حالة الطلب وتسجيل الحدث.', 'Status updated and logged.'))
   }
 
   async function addNote(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (busy || !request || !note.trim()) return
-    setBusy(true)
-    setFeedback('')
-    setErrorMsg('')
-    try {
-      await api(`/admin/quote-requests/${request.id}/events`, {
-        method: 'POST',
-        body: { version: request.version, body: note.trim() },
-      })
-      setNote('')
-      await detailQuery.refresh()
-      setFeedback(c('تمت إضافة الملاحظة الداخلية.', 'Internal note recorded.'))
-    } catch (err) {
-      setErrorMsg(formatApiError(err, lang))
-    } finally {
-      setBusy(false)
-    }
+    if (note.trim().length < 2) return
+    await performRequestAction('note', '/events', 'POST', {
+      body: note.trim(),
+    }, c('تمت إضافة الملاحظة الداخلية.', 'Internal note recorded.'))
   }
-
-  const linkedQuotations = quotationsQuery.data || []
 
   return (
     <>
@@ -780,16 +807,148 @@ export function RequestsPage({ id }: { id?: string }) {
         </div>
       </div>
 
-      {feedback && (
-        <p role="status" className="mb-4 text-sm font-medium text-primary">
-          {feedback}
-        </p>
-      )}
-      {errorMsg && (
-        <p role="alert" className="mb-4 text-sm font-medium text-red-700">
-          {errorMsg}
-        </p>
-      )}
+      <section className="panel mb-6 bg-card" aria-labelledby="request-workflow-title">
+        <h2 id="request-workflow-title" className="mb-5 text-xl font-bold">
+          {c('إدارة الطلب', 'Manage request')}
+        </h2>
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+          <form className="min-w-0 space-y-4 rounded-xl border bg-muted/30 p-4 sm:p-5" onSubmit={runTransition}>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-semibold">{c('تغيير حالة الطلب', 'Change request status')}</h3>
+              <span className="text-sm text-muted-foreground">{c('الحالة الحالية', 'Current status')}</span>
+              <RequestStatusBadge status={request.status} />
+            </div>
+            <Field label={c('الحالة التالية', 'Next status')}>
+              <select
+                className="control"
+                value={nextStatus}
+                disabled={busy || allowedTransitions.length === 0}
+                onChange={(e) => {
+                  setNextStatus(e.target.value as QuoteRequestStatus | '')
+                  setReason('')
+                  setFeedback(null)
+                }}
+              >
+                <option value="">{c('اختر الحالة التالية', 'Choose the next status')}</option>
+                {allowedTransitions.map((status) => (
+                  <option key={status} value={status}>
+                    {requestStatusLabel(status, c)}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {awaitingAssignee && (
+              <p className="text-sm text-muted-foreground">
+                {c('اختار مسؤول متابعة واحفظ التعيين عشان ينتقل الطلب إلى «معيّن».', 'Choose a case owner and save the assignment to mark the request as assigned.')}
+              </p>
+            )}
+            {awaitingDelivery && (
+              <p className="text-sm text-muted-foreground">
+                {quotationsQuery.isLoading
+                  ? c('جاري التحقق من عروض الأسعار المرتبطة…', 'Checking linked quotations…')
+                  : quotationsQuery.error
+                    ? c('تعذر التحقق من إرسال عرض السعر.', 'Unable to verify quotation delivery.')
+                    : c('أصدر عرض سعر للطلب وسجّل إرساله للعميل أولًا.', 'Issue a quotation for this request and record its delivery first.')}{' '}
+                <a href="#linked-request-quotations" className="text-primary underline">
+                  {c('عروض الأسعار المرتبطة', 'Linked quotations')}
+                </a>
+              </p>
+            )}
+            {nextStatus && !awaitingAssignee && !awaitingDelivery && (
+              <Field
+                label={needsReason ? c('سبب الانتقال (إلزامي)', 'Reason (required)') : c('سبب الانتقال (اختياري)', 'Reason (optional)')}
+                hint={needsReason ? c('اكتب ٣ أحرف على الأقل. السبب هيتسجل في السجل الزمني.', 'Enter at least 3 characters. The reason appears in the timeline.') : undefined}
+              >
+                <input
+                  className="control"
+                  required={needsReason}
+                  minLength={needsReason ? 3 : undefined}
+                  maxLength={1000}
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                />
+              </Field>
+            )}
+            <RequestActionFeedback action="transition" feedback={feedback} />
+            <button
+              type="submit"
+              className="btn-primary w-full sm:w-auto"
+              disabled={!canTransition}
+            >
+              {pendingAction === 'transition' && <Loader2 className="size-4 animate-spin" />}
+              {c('تأكيد تغيير الحالة', 'Confirm status change')}
+            </button>
+          </form>
+
+          <div className="min-w-0 space-y-5">
+            <form
+              className="space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void performRequestAction('priority', '', 'PATCH', { priority }, c('تم حفظ الأولوية.', 'Priority saved.'))
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-semibold">{c('أولوية الطلب', 'Request priority')}</h3>
+                <Badge tone={PRIORITY_OPTIONS[request.priority || 'normal'][2]}>
+                  {c(PRIORITY_OPTIONS[request.priority || 'normal'][0], PRIORITY_OPTIONS[request.priority || 'normal'][1])}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-36 flex-1">
+                  <Field label={c('تغيير الأولوية', 'Change priority')}>
+                    <select className="control" value={priority} onChange={(e) => setPriority(e.target.value as RequestPriority)}>
+                      {Object.entries(PRIORITY_OPTIONS).map(([value, [ar, en]]) => (
+                        <option key={value} value={value}>{c(ar, en)}</option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+                <button type="submit" className="btn-outline" disabled={busy || priority === (request.priority || 'normal')}>
+                  {c('حفظ الأولوية', 'Save priority')}
+                </button>
+              </div>
+              <RequestActionFeedback action="priority" feedback={feedback} />
+            </form>
+
+            <div className="space-y-3 border-t pt-4">
+              <h3 className="font-semibold">{c('تعيين الطلب', 'Assign request')}</h3>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-36 flex-1">
+                  <Field label={c('مسؤول المتابعة', 'Case owner')}>
+                    <select
+                      className="control"
+                      value={assigneeId}
+                      disabled={teamQuery.isLoading || Boolean(teamQuery.error)}
+                      onChange={(e) => setAssigneeId(e.target.value)}
+                    >
+                      <option value="">{c('غير معيّن', 'Unassigned')}</option>
+                      {assigneeId && !(teamQuery.data || []).some((m) => m.active && m.id === assigneeId) && (
+                        <option value={assigneeId}>{c('المسؤول الحالي', 'Current assignee')}</option>
+                      )}
+                      {(teamQuery.data || []).filter((m) => m.active).map((m) => (
+                        <option key={m.id} value={m.id}>{m.displayName}</option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={busy || teamQuery.isLoading || Boolean(teamQuery.error) || assigneeId === (request.assignedTo || '')}
+                  onClick={() => void saveAssignment()}
+                >
+                  {c('حفظ التعيين', 'Save assignment')}
+                </button>
+              </div>
+              {teamQuery.error && (
+                <p className="text-sm text-muted-foreground">{c('تعذر تحميل مسؤولي المتابعة.', 'Unable to load case owners.')}</p>
+              )}
+              <RequestActionFeedback action="assignment" feedback={feedback} />
+            </div>
+          </div>
+        </div>
+      </section>
 
       <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
         <div className="space-y-6">
@@ -858,14 +1017,23 @@ export function RequestsPage({ id }: { id?: string }) {
             )}
           </section>
 
-          <section className="panel bg-card">
-            <div className="mb-4 flex items-center justify-between">
+          <section id="linked-request-quotations" className="panel scroll-mt-6 bg-card">
+            <div className="mb-4">
               <h2 className="text-xl font-bold">
                 {c('عروض الأسعار المرتبطة', 'Linked quotations')}
               </h2>
 
             </div>
-            {linkedQuotations.length ? (
+            {quotationsQuery.error ? (
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <p role="alert">{c('تعذر تحميل عروض الأسعار المرتبطة.', 'Unable to load linked quotations.')}</p>
+                <button type="button" className="text-primary underline" onClick={() => void quotationsQuery.refresh().catch(() => undefined)}>
+                  {c('حاول مرة تانية', 'Retry')}
+                </button>
+              </div>
+            ) : quotationsQuery.isLoading ? (
+              <p role="status" className="text-sm text-muted-foreground">{c('جاري تحميل عروض الأسعار…', 'Loading linked quotations…')}</p>
+            ) : linkedQuotations.length ? (
               <div className="space-y-2">
                 {linkedQuotations.map((q) => (
                   <Link
@@ -880,6 +1048,7 @@ export function RequestsPage({ id }: { id?: string }) {
                       </strong>
                       <small className="block text-xs text-muted-foreground">
                         {c(...QUOTATION_STATUS_LABELS[q.status])} · PDF: {c(...PDF_STATUS_LABELS[q.pdfStatus || 'none'])}
+                        {hasQuotationDelivery(q) && ` · ${c('تم تسجيل الإرسال', 'Delivery recorded')}`}
                       </small>
                     </div>
                     <strong dir="ltr" className="font-mono text-sm">
@@ -912,8 +1081,10 @@ export function RequestsPage({ id }: { id?: string }) {
               <textarea
                 className="control"
                 rows={3}
+                maxLength={2000}
+                aria-label={c('ملاحظة داخلية', 'Internal note')}
                 placeholder={c(
-                  'أضف ملاحظة متابعة داخلية محفوظة في قاعدة البيانات…',
+                  'أضف ملاحظة متابعة داخلية…',
                   'Add an internal follow-up note persisted to the database…',
                 )}
                 value={note}
@@ -922,39 +1093,52 @@ export function RequestsPage({ id }: { id?: string }) {
               <button
                 type="submit"
                 className="btn-primary"
-                disabled={busy || !note.trim()}
+                disabled={busy || note.trim().length < 2}
               >
-                {busy && <Loader2 className="size-4 animate-spin" />}
+                {pendingAction === 'note' && <Loader2 className="size-4 animate-spin" />}
                 {c('حفظ الملاحظة', 'Save note')}
               </button>
+              <RequestActionFeedback action="note" feedback={feedback} />
             </form>
 
             <ol className="space-y-3 text-sm">
-              {(request.events || []).map((ev) => (
-                <li
-                  key={ev.id}
-                  className="rounded-lg border-s-2 border-primary bg-muted/40 py-2.5 ps-4 pe-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                    <span className="font-mono font-semibold text-foreground">
-                      {ev.kind}
-                      {ev.detail?.to
-                        ? ` (${ev.detail?.from || '—'} → ${ev.detail?.to})`
-                        : ''}
-                    </span>
-                    <time>
-                      {new Date(ev.createdAt).toLocaleString(
-                        lang === 'ar' ? 'ar-EG' : 'en-EG',
-                        { timeZone: 'Africa/Cairo' },
+              {[...(request.events || [])].reverse().map((ev) => {
+                const { body, from, to, status, reason } = ev.detail || {}
+                const next = to || (ev.kind === 'transition' && typeof status === 'string' ? status : '')
+                return (
+                  <li
+                    key={ev.id}
+                    className="rounded-lg border-s-2 border-primary bg-muted/40 py-2.5 ps-4 pe-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <span className="font-semibold text-foreground">
+                        {requestEventLabel(ev, c)}
+                      </span>
+                      <time dateTime={ev.createdAt}>
+                        {new Date(ev.createdAt).toLocaleString(
+                          lang === 'ar' ? 'ar-EG' : 'en-EG',
+                          { timeZone: 'Africa/Cairo' },
                       )}
                     </time>
                   </div>
-                  {ev.detail?.body && (
-                    <p className="mt-1.5 leading-7">{ev.detail?.body}</p>
+                  {next && (
+                    <p className="mt-1.5 text-muted-foreground">
+                      {from
+                        ? c(`من ${requestStatusLabel(from, c)} إلى ${requestStatusLabel(next, c)}`, `From ${requestStatusLabel(from, c)} to ${requestStatusLabel(next, c)}`)
+                        : requestStatusLabel(next, c)}
+                    </p>
+                  )}
+                  {body && <p className="mt-1.5 whitespace-pre-wrap break-words leading-7">{body}</p>}
+                  {typeof reason === 'string' && reason.trim() && (
+                    <p className="mt-1.5 whitespace-pre-wrap break-words leading-7">{c('السبب', 'Reason')}{' — '}{reason}</p>
                   )}
                 </li>
-              ))}
+                )
+              })}
             </ol>
+            {!request.events?.length && (
+              <p className="text-sm text-muted-foreground">{c('لسه مفيش أحداث مسجّلة للطلب.', 'No activity recorded yet.')}</p>
+            )}
           </section>
         </div>
 
@@ -982,194 +1166,99 @@ export function RequestsPage({ id }: { id?: string }) {
             </p>
             <p className="pt-1 text-xs text-muted-foreground">
               {c('قناة التواصل المفضلة:', 'Preferred channel:')}{' '}
-              {request.customerSnapshot?.preferredChannel} ·{' '}
+              {c(...(CONTACT_CHANNEL_LABELS[request.customerSnapshot?.preferredChannel || ''] || ['غير محددة', 'Not specified']))} ·{' '}
               {c('سياسة:', 'Policy:')} {request.privacy?.policyVersion}
             </p>
           </div>
 
-          <div className="panel space-y-4 bg-card">
-            <h2 className="text-lg font-bold">
-              {c('التعيين وانتقال الحالة', 'Assignment & transition')}
-            </h2>
-
-            <div className="space-y-2">
-              <Field label={c('مسؤول المتابعة (أدمن)', 'Assigned Admin')}>
-                <select
-                  className="control"
-                  value={assigneeId}
-                  onChange={(e) => setAssigneeId(e.target.value)}
-                >
-                  <option value="">{c('غير معيّن', 'Unassigned')}</option>
-                  {(teamQuery.data || [])
-                    .filter((m) => m.active)
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName}
-                      </option>
-                    ))}
-                </select>
-              </Field>
-              <button
-                type="button"
-                className="btn-outline w-full"
-                disabled={busy}
-                onClick={() => void saveAssignment()}
-              >
-                {c('حفظ التعيين', 'Save assignment')}
-              </button>
-            </div>
-
-            {allowedTransitions.length > 0 && (
-              <form
-                className="space-y-3 border-t pt-4"
-                onSubmit={runTransition}
-              >
-                <Field
-                  label={c('انتقال الحالة المسموح', 'Allowed next status')}
-                >
-                  <select
-                    className="control"
-                    value={nextStatus}
-                    onChange={(e) => setNextStatus(e.target.value)}
-                  >
-                    {allowedTransitions.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field
-                  label={
-                    needsReason
-                      ? c(
-                          'سبب الانتقال (إلزامي)',
-                          'Transition reason (required)',
-                        )
-                      : c('ملاحظة / سبب (اختياري)', 'Reason / note (optional)')
-                  }
-                >
-                  <input
-                    className="control"
-                    required={needsReason}
-                    value={reason}
-                    onChange={(e) => setReason(e.target.value)}
-                  />
-                </Field>
-                <button
-                  type="submit"
-                  className="btn-primary w-full"
-                  disabled={busy}
-                >
-                  {busy && <Loader2 className="size-4 animate-spin" />}
-                  {c('تنفيذ انتقال الحالة', 'Transition status')}
-                </button>
-              </form>
-            )}
-          </div>
-
-          <form className="panel space-y-4 bg-card" onSubmit={saveMetadata}>
-            <h2 className="text-lg font-bold">
-              {c(
-                'الأولوية وموعد المتابعة والربط',
-                'Priority, follow-up & CRM link',
-              )}
-            </h2>
-            <Field label={c('الأولوية', 'Priority')}>
-              <select
-                className="control"
-                value={priority}
-                onChange={(e) => setPriority(e.target.value as any)}
-              >
-                <option value="low">{c('منخفضة', 'Low')}</option>
-                <option value="normal">{c('عادية', 'Normal')}</option>
-                <option value="high">{c('مرتفعة', 'High')}</option>
-                <option value="urgent">{c('عاجلة', 'Urgent')}</option>
-              </select>
-            </Field>
-            <fieldset className="space-y-2">
-              <legend className="mb-2 text-sm font-medium">
-                {c('موعد المتابعة القادم', 'Next follow-up')}
-              </legend>
-              <div className="grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
-                <Field label={c('التاريخ', 'Date')}>
-                  <input
-                    type="date"
-                    dir="ltr"
-                    className="control min-w-0"
-                    value={followUpDate}
-                    onChange={(e) => {
-                      setFollowUpDate(e.target.value)
-                      setFollowUpError('')
-                    }}
-                  />
-                </Field>
-                <Field label={c('الساعة', 'Time')}>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    dir="ltr"
-                    className="control min-w-0"
-                    placeholder="14:30"
-                    maxLength={5}
-                    value={followUpTime}
-                    onChange={(e) => {
-                      setFollowUpTime(e.target.value)
-                      setFollowUpError('')
-                    }}
-                  />
-                </Field>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
-                <span className="text-muted-foreground">
-                  {c('24 ساعة بتوقيت جهازك', '24-hour time on your device')}
-                </span>
-                {(followUpDate || followUpTime) && (
-                  <button
-                    type="button"
-                    className="text-primary underline"
-                    onClick={() => {
-                      setFollowUpDate('')
-                      setFollowUpTime('')
-                      setFollowUpError('')
-                    }}
-                  >
-                    {c('مسح الموعد', 'Clear date and time')}
-                  </button>
-                )}
-              </div>
-              {followUpError && (
-                <p className="text-sm text-red-700" role="alert">
-                  {followUpError}
-                </p>
-              )}
-            </fieldset>
-            <Field label={c('ربط بسجل عميل', 'Linked customer contact')}>
-              <RemoteSelect
-                resource="customers"
-                value={contactId}
-                onChange={setContactId}
-                label={c('اختيار عميل', 'Choose customer')}
-              />
-              {contactId && (
-                <Link
-                  className="text-sm text-primary underline"
-                  href={`/admin/customers/${contactId}`}
-                >
-                  {c('فتح سجل العميل وطلباته', 'Open customer history')}
-                </Link>
-              )}
-            </Field>
-            <button
-              type="submit"
-              className="btn-outline w-full"
-              disabled={busy}
-            >
-              {c('حفظ بيانات المتابعة', 'Save follow-up settings')}
-            </button>
-          </form>
         </aside>
       </div>
+
+      <form className="panel mt-6 space-y-5 bg-card" onSubmit={saveMetadata}>
+        <h2 className="flex items-center gap-2 text-xl font-bold">
+          <Settings2 className="size-5 text-primary" aria-hidden="true" />
+          {c('المتابعة وربط العميل', 'Follow-up and customer link')}
+        </h2>
+        <div className="grid items-start gap-6 md:grid-cols-2">
+          <fieldset className="space-y-2">
+            <legend className="mb-2 text-sm font-medium">
+              {c('موعد المتابعة القادم', 'Next follow-up')}
+            </legend>
+            <div className="grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3">
+              <Field label={c('التاريخ', 'Date')}>
+                <input
+                  type="date"
+                  dir="ltr"
+                  className="control min-w-0"
+                  value={followUpDate}
+                  onChange={(e) => {
+                    setFollowUpDate(e.target.value)
+                    setFollowUpError('')
+                  }}
+                />
+              </Field>
+              <Field label={c('الساعة', 'Time')}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  dir="ltr"
+                  className="control min-w-0"
+                  placeholder="14:30"
+                  maxLength={5}
+                  value={followUpTime}
+                  onChange={(e) => {
+                    setFollowUpTime(e.target.value)
+                    setFollowUpError('')
+                  }}
+                />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
+              <span className="text-muted-foreground">
+                {c('24 ساعة بتوقيت جهازك', '24-hour time on your device')}
+              </span>
+              {(followUpDate || followUpTime) && (
+                <button
+                  type="button"
+                  className="text-primary underline"
+                  onClick={() => {
+                    setFollowUpDate('')
+                    setFollowUpTime('')
+                    setFollowUpError('')
+                  }}
+                >
+                  {c('مسح الموعد', 'Clear date and time')}
+                </button>
+              )}
+            </div>
+            {followUpError && (
+              <p className="text-sm text-red-700" role="alert">
+                {followUpError}
+              </p>
+            )}
+          </fieldset>
+          <Field label={c('ربط بسجل عميل', 'Linked customer contact')}>
+            <RemoteSelect
+              resource="customers"
+              value={contactId}
+              onChange={setContactId}
+              label={c('اختيار عميل', 'Choose customer')}
+            />
+            {contactId && (
+              <Link
+                className="text-sm text-primary underline"
+                href={`/admin/customers/${contactId}`}
+              >
+                {c('فتح سجل العميل وطلباته', 'Open customer history')}
+              </Link>
+            )}
+          </Field>
+        </div>
+        <RequestActionFeedback action="follow-up" feedback={feedback} />
+        <button type="submit" className="btn-outline w-full sm:w-auto" disabled={busy}>
+          {c('حفظ المتابعة والربط', 'Save follow-up and link')}
+        </button>
+      </form>
     </>
   )
 }

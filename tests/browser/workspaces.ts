@@ -83,10 +83,14 @@ let request: any = {
       },
     },
   ],
-  events: [],
+  events: [
+    { id: randomUUID(), kind: 'received', createdAt: now },
+    { id: randomUUID(), kind: 'update_follow_up', createdAt: now },
+  ],
 }
 let quotation: any
 let conflict = false
+let rejectTransition = false
 const writes: any[] = []
 ;(async () => {
   const browser = await chromium.launch({
@@ -158,6 +162,7 @@ const writes: any[] = []
             ...request,
             version: request.version + 1,
             events: [
+              ...request.events,
               {
                 id: randomUUID(),
                 kind: 'note',
@@ -209,7 +214,39 @@ const writes: any[] = []
           }
           return ok(quotation)
         }
-        if (path === `/admin/quote-requests/${request.id}`) return ok(request)
+        if (path === `/admin/quote-requests/${request.id}/transitions`) {
+          const input = req.postDataJSON()
+          assert.equal(input.version, request.version)
+          writes.push({ path, ...input })
+          if (rejectTransition) {
+            return route.fulfill({
+              status: 422,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: { code: 'RFQ_REASON_REQUIRED', message: 'A reason or approval reference is required.' } }),
+            })
+          }
+          request = {
+            ...request,
+            version: request.version + 1,
+            status: input.status,
+            events: [...request.events, {
+              id: randomUUID(),
+              kind: 'transition',
+              detail: { status: input.status, reason: input.reason },
+              createdAt: now,
+            }],
+          }
+          return ok(request)
+        }
+        if (path === `/admin/quote-requests/${request.id}`) {
+          if (method === 'PATCH') {
+            const input = req.postDataJSON()
+            assert.equal(input.version, request.version)
+            writes.push({ path, ...input })
+            request = { ...request, ...input, version: request.version + 1 }
+          }
+          return ok(request)
+        }
         if (path === '/admin/categories') return ok([category])
         if (path === '/admin/brands') return ok([brand])
         if (path === '/admin/units') return ok([unit])
@@ -308,9 +345,71 @@ const writes: any[] = []
         .count(),
       0,
     )
+    await context.addCookies([{ name: 'mas-lang', value: 'ar', url: base }])
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`${base}/admin/quote-requests/${request.id}`, { waitUntil: 'networkidle' })
+    const nextStatus = page.getByLabel('الحالة التالية', { exact: true })
+    const confirmStatus = page.getByRole('button', { name: 'تأكيد تغيير الحالة', exact: true })
+    const writeCount = writes.length
+    await nextStatus.waitFor()
+    await page.getByText('تم استلام الطلب', { exact: true }).waitFor()
+    await page.getByText('تم تحديث بيانات إدارة الطلب', { exact: true }).waitFor()
+    assert.equal(await nextStatus.inputValue(), '')
+    assert.deepEqual(await nextStatus.locator('option').allTextContents(), [
+      'اختر الحالة التالية', 'بانتظار العميل', 'تم تقديم عرض', 'غير ناجح', 'ملغى',
+    ])
+    await nextStatus.selectOption('quoted')
+    await page.getByText('أصدر عرض سعر للطلب وسجّل إرساله للعميل أولًا.').waitFor()
+    assert.equal(await confirmStatus.isDisabled(), true)
+    await nextStatus.selectOption('awaiting_customer')
+    const reason = page.getByLabel('سبب الانتقال (إلزامي)', { exact: true })
+    assert.equal(await reason.getAttribute('required'), '')
+    assert.equal(await confirmStatus.isDisabled(), true)
+    await reason.fill('  س  ')
+    assert.equal(await confirmStatus.isDisabled(), true)
+    assert.equal(writes.length, writeCount)
+    await reason.fill('بانتظار الكمية النهائية')
+    rejectTransition = true
+    await confirmStatus.click()
+    await page.getByRole('alert').filter({ hasText: 'اكتب سبب الانتقال أو مرجع الموافقة' }).waitFor()
+    assert.equal(await reason.inputValue(), 'بانتظار الكمية النهائية')
+    rejectTransition = false
+    await confirmStatus.click()
+    await page.getByText('تم تحديث حالة الطلب وتسجيل الحدث.').waitFor()
+    await page.getByText('تم تغيير الحالة', { exact: true }).waitFor()
+    await page.getByText('السبب — بانتظار الكمية النهائية', { exact: true }).waitFor()
+    assert.equal(await nextStatus.inputValue(), '')
+
+    quotation = { ...quotation, status: 'sent' }
+    await page.reload({ waitUntil: 'networkidle' })
+    await nextStatus.selectOption('quoted')
+    await confirmStatus.click()
+    await page.getByText('تم تحديث حالة الطلب وتسجيل الحدث.').waitFor()
+    assert.equal(request.status, 'quoted')
+    const followUp = page.getByRole('heading', { name: 'المتابعة وربط العميل' })
+    const timeline = page.getByRole('heading', { name: 'السجل الزمني والملاحظات الداخلية' })
+    assert.ok((await followUp.boundingBox())!.y > (await timeline.boundingBox())!.y)
+    await page.getByLabel('التاريخ', { exact: true }).fill('2027-02-12')
+    await page.getByLabel('الساعة', { exact: true }).fill('١٤٣٠')
+    await page.getByLabel('تغيير الأولوية', { exact: true }).selectOption('urgent')
+    await page.getByRole('button', { name: 'حفظ الأولوية', exact: true }).click()
+    await page.getByText('تم حفظ الأولوية.', { exact: true }).waitFor()
+    assert.deepEqual(Object.keys(writes.at(-1)).sort(), ['path', 'priority', 'version'])
+    assert.equal(await page.getByLabel('الساعة', { exact: true }).inputValue(), '١٤٣٠')
+    await page.getByRole('button', { name: 'حفظ المتابعة والربط', exact: true }).click()
+    await page.getByText('تم حفظ المتابعة والربط.', { exact: true }).waitFor()
+    assert.deepEqual(Object.keys(writes.at(-1)).sort(), ['contactId', 'followUpAt', 'path', 'version'])
+    assert.ok(typeof request.followUpAt === 'string' && Number.isFinite(Date.parse(request.followUpAt)))
+    for (const width of [320, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      for (const field of [nextStatus, page.getByLabel('تغيير الأولوية'), page.getByLabel('التاريخ')]) {
+        const box = await field.boundingBox()
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width, `Request field overflows at ${width}px`)
+      }
+    }
     assert.deepEqual(errors, [])
     console.log(
-      `PASS: workspace product save/reload, 409 input retention, versioned notes, quotation draft/issue/processing (${writes.length} intercepted writes).`,
+      `PASS: product editing and conflict recovery, versioned notes, quotation draft and issue, Arabic request workflow and priority (${writes.length} intercepted writes).`,
     )
   } finally {
     await browser.close()
